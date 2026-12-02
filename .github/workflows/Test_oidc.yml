@@ -1,0 +1,60 @@
+name: Test VS Marketplace OIDC
+
+on:
+  workflow_dispatch: # Manual trigger for testing
+
+jobs:
+  test-oidc-token:
+    runs-on: ubuntu-latest
+    # Optional: uncomment if your Marketplace policy is scoped to a GitHub Environment
+    # environment: production
+    permissions:
+      id-token: write # Required to request the GitHub OIDC token
+      contents: read
+
+    env:
+      PUBLISHER_NAME: "your-publisher-id" # Replace with your exact VS Marketplace publisher ID
+
+    steps:
+      - name: Request GitHub OIDC token and exchange for VS Marketplace token
+        run: |
+          set -euo pipefail
+
+          # 1. Request OIDC token from GitHub with the VS Marketplace audience
+          OIDC_RESPONSE=$(curl -sf \
+            -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=marketplace.visualstudio.com")
+
+          OIDC_TOKEN=$(echo "${OIDC_RESPONSE}" | jq -r '.value')
+          echo "::add-mask::${OIDC_TOKEN}"
+
+          if [ -z "${OIDC_TOKEN}" ] || [ "${OIDC_TOKEN}" = "null" ]; then
+            echo "Failed to obtain GitHub OIDC token."
+            exit 1
+          fi
+          echo "GitHub OIDC token acquired."
+
+          # 2. Exchange OIDC token for a short-lived VS Marketplace token
+          HTTP_RESPONSE=$(curl -sS -w "\n%{http_code}" \
+            -X POST "https://marketplace.visualstudio.com/_apis/gallery/token?api-version=7.2-preview.1" \
+            -H "Authorization: FederatedToken ${OIDC_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"publisherName\": \"${PUBLISHER_NAME}\"}")
+
+          HTTP_BODY=$(echo "${HTTP_RESPONSE}" | sed '$d')
+          HTTP_STATUS=$(echo "${HTTP_RESPONSE}" | tail -n1)
+
+          if [ "${HTTP_STATUS}" -ne 200 ]; then
+            echo "Token exchange failed with HTTP ${HTTP_STATUS}:"
+            echo "${HTTP_BODY}"
+            exit 1
+          fi
+
+          # Mask the issued token so it never leaks in logs
+          MP_TOKEN=$(echo "${HTTP_BODY}" | jq -r '.token // .accessToken // empty')
+          if [ -n "${MP_TOKEN}" ]; then
+            echo "::add-mask::${MP_TOKEN}"
+            echo "Success: VS Marketplace token issued (length: ${#MP_TOKEN})."
+          else
+            echo "Success: HTTP 200 received from VS Marketplace token endpoint."
+          fi
